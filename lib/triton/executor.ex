@@ -5,7 +5,7 @@ defmodule Triton.Executor do
     quote do
       def all(query, options \\ []) do
         case Triton.Executor.execute(query, options) do
-          {:error, err} -> {:error, err.message}
+          {:error, err} -> {:error, Triton.Error.message(err)}
           {:ok, results} -> {:ok, transform_results(query, results, options)}
         end
       end
@@ -14,14 +14,14 @@ defmodule Triton.Executor do
         query = [{:stream, true} | query]
 
         case Triton.Executor.execute(query, options) do
-          {:error, err} -> {:error, err.message}
+          {:error, err} -> {:error, Triton.Error.message(err)}
           {:ok, results} -> {:ok, transform_results(query, results, options)}
         end
       end
 
       def count(query, options \\ []) do
         case Triton.Executor.execute([{:count, true} | query], options) do
-          {:error, err} -> {:error, err.message}
+          {:error, err} -> {:error, Triton.Error.message(err)}
           results -> results
         end
       end
@@ -35,14 +35,14 @@ defmodule Triton.Executor do
 
       def save(query, options \\ []) do
         case Triton.Executor.execute(query, options) do
-          {:error, err} -> {:error, err.message}
+          {:error, err} -> {:error, Triton.Error.message(err)}
           result -> result
         end
       end
 
       def del(query, options \\ []) do
         case Triton.Executor.execute(query, options) do
-          {:error, err} -> {:error, err.message}
+          {:error, err} -> {:error, Triton.Error.message(err)}
           result -> result
         end
       end
@@ -50,7 +50,7 @@ defmodule Triton.Executor do
       def batch_execute(queries, options \\ []) do
         case Triton.Executor.batch_execute(queries, options) do
           {:ok, results} -> {:ok, results}
-          {:error, err} -> {:error, err.message}
+          {:error, err} -> {:error, Triton.Error.message(err)}
         end
       end
 
@@ -129,28 +129,35 @@ defmodule Triton.Executor do
       end)
 
     Xandra.Cluster.run(cluster, fn conn ->
-      batch =
-        cqls
-        |> Enum.reduce(Xandra.Batch.new(), fn ({cql, prepared}, acc) ->
-          case prepared do
-            nil -> Xandra.Batch.add(acc, cql)
-            prepared ->
-              {:ok, statement} = prepare_query(conn, cql, options)
-              Xandra.Batch.add(acc, statement, atom_to_string_keys(prepared))
-          end
-        end)
+      case build_batch(conn, cqls, options) do
+        {:ok, batch} ->
+          exec_fn =
+            fn ->
+              with {:ok, %Xandra.Void{}} <- Xandra.execute(conn, batch, options),
+                   do: {:ok, :success}
+            end
 
-      exec_fn =
-        fn ->
-          with {:ok, %Xandra.Void{}} <- Xandra.execute(conn, batch, options),
-               do: {:ok, :success}
+          {duration_ms, result} = Triton.APM.execute(exec_fn)
+          _ = Triton.APM.from_query!(Enum.at(queries, 0), cluster, duration_ms, result, Enum.count(queries))
+              |> Triton.APM.record(apm_module)
+
+          result
+
+        error -> error
+      end
+    end)
+  end
+
+  defp build_batch(conn, cqls, options) do
+    Enum.reduce_while(cqls, {:ok, Xandra.Batch.new()}, fn
+      {cql, nil}, {:ok, batch} ->
+        {:cont, {:ok, Xandra.Batch.add(batch, cql)}}
+
+      {cql, prepared}, {:ok, batch} ->
+        case prepare_query(conn, cql, options) do
+          {:ok, statement} -> {:cont, {:ok, Xandra.Batch.add(batch, statement, atom_to_string_keys(prepared))}}
+          error -> {:halt, error}
         end
-
-      {duration_ms, result} = Triton.APM.execute(exec_fn)
-      _ = Triton.APM.from_query!(Enum.at(queries, 0), cluster, duration_ms, result, Enum.count(queries))
-          |> Triton.APM.record(apm_module)
-
-      result
     end)
   end
 
@@ -319,11 +326,11 @@ defmodule Triton.Executor do
   end
 
   defp execute_cql(cluster, :stream, cql, nil, options) do
-    with options <- set_consistency(options, :stream),
-      pages <- Xandra.Cluster.stream_pages!(cluster, cql, [], options) do
-      results = pages
-        |> Stream.flat_map(fn page -> Enum.to_list(page) |> format_results end)
-      {:ok, results}
+    options = set_consistency(options, :stream)
+
+    case Xandra.Cluster.stream_pages!(cluster, cql, [], options) do
+      {:error, _} = error -> error
+      pages -> {:ok, Stream.flat_map(pages, fn page -> Enum.to_list(page) |> format_results end)}
     end
   end
   defp execute_cql(cluster, :stream, cql, prepared, options) do
@@ -340,32 +347,21 @@ defmodule Triton.Executor do
   end
 
   defp execute_cql(cluster, :select, cql, nil, options) do
-    with options <- set_consistency(options, :select),
-      {:ok, page} <- Xandra.Cluster.execute(cluster, cql, [], options),
-      formatted_page = Enum.to_list(page) |> format_results
-    do
-      case page.paging_state do
-        nil -> {:ok, formatted_page}
-        paging_state ->
-          {:ok, results} = execute_cql(cluster, :select, cql, nil, Keyword.put(options, :paging_state, paging_state))
-          {:ok, formatted_page ++ results}
-      end
-    end
+    fetch_pages(set_consistency(options, :select), fn options ->
+      Xandra.Cluster.execute(cluster, cql, [], options)
+    end)
   end
+  # Prepared per page: statements are cached per connection and each page may use a different one.
   defp execute_cql(cluster, :select, cql, prepared, options) do
-    Xandra.Cluster.run(cluster, fn conn ->
-      with options <- set_consistency(options, :select),
-        {:ok, statement} <- prepare_query(conn, cql, options),
-        {:ok, page} <- Xandra.execute(conn, statement, atom_to_string_keys(prepared), options),
-        formatted_page = Enum.to_list(page) |> format_results
-      do
-        case page.paging_state do
-          nil -> {:ok, formatted_page}
-          paging_state ->
-            {:ok, results} = execute_cql(cluster, :select, cql, prepared, Keyword.put(options, :paging_state, paging_state))
-            {:ok, formatted_page ++ results}
+    params = atom_to_string_keys(prepared)
+
+    fetch_pages(set_consistency(options, :select), fn options ->
+      Xandra.Cluster.run(cluster, fn conn ->
+        with {:ok, statement} <- prepare_query(conn, cql, options)
+        do
+          Xandra.execute(conn, statement, params, options)
         end
-      end
+      end)
     end)
   end
 
@@ -405,6 +401,22 @@ defmodule Triton.Executor do
         error -> error |> execute_error
       end
     end)
+  end
+
+  # Public only so it can be tested without a live cluster.
+  @doc false
+  def fetch_pages(options, fetch, acc \\ []) do
+    case fetch.(options) do
+      {:ok, page} ->
+        acc = [Enum.to_list(page) |> format_results | acc]
+
+        case page.paging_state do
+          nil -> {:ok, acc |> Enum.reverse |> Enum.concat}
+          paging_state -> fetch_pages(Keyword.put(options, :paging_state, paging_state), fetch, acc)
+        end
+
+      error -> error
+    end
   end
 
   defp execute_error({:ok, %Xandra.Page{} = page}) do
@@ -456,11 +468,11 @@ defmodule Triton.Executor do
   """
   Some options aren't accepted for `Xandra.prepare` (like :consistency). This is filtered out here.
   """
+  # Xandra.prepare/3 raises on any option it doesn't accept (e.g. :page_size), so pass only these.
+  @prepare_options [:compressor, :force, :tracing, :custom_payload, :telemetry_metadata, :timeout]
+
   def prepare_query(conn, cql, options) do
-    options = options
-              |> Keyword.delete(:paging_state)
-              |> Keyword.delete(:consistency)
-    Xandra.prepare(conn, cql, options)
+    Xandra.prepare(conn, cql, Keyword.take(options, @prepare_options))
   end
 
   def set_consistency(options, query_type) do
