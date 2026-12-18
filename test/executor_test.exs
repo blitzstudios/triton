@@ -353,7 +353,7 @@ defmodule Triton.Executor.Tests do
     inserted =
       100..1000
       |> Enum.map(fn id ->
-        %{id1: Kernel.to_string(id), id2: id, data: "data!", map: nil, transformed: nil}
+        %{id1: Kernel.to_string(id), id2: id, data: String.duplicate("x", 2_000), map: nil, transformed: nil}
       end)
      actual =
       inserted
